@@ -207,6 +207,7 @@ NNODES=$NNODES
 GPUS=$GPUS
 RDZV_PORT=$RDZV_PORT
 CONFIG="$CONFIG"
+DATA_ROOT="$DATA_ROOT"
 DATA_ROOT_FLAG="$DATA_ROOT_FLAG"
 DENSE_STRATEGY="$DENSE_STRATEGY"
 MAX_STEPS=$MAX_STEPS
@@ -309,6 +310,11 @@ DOCKER_CMD+=(
 # instead of falling back to fused_uvm_caching when the planner's default 32 GB is too tight.
 [[ -n "$HBM_CAP_GB" ]] && DOCKER_CMD+=(-e "PRIMUS_TORCHREC_HBM_CAP_GB=$HBM_CAP_GB")
 [[ -n "$DDR_CAP_GB" ]] && DOCKER_CMD+=(-e "PRIMUS_TORCHREC_DDR_CAP_GB=$DDR_CAP_GB")
+# Mount the data root (out-of-tree) into the container at the same path so
+# --data-root paths resolve inside the container.
+if [[ -n "$DATA_ROOT" && -d "$DATA_ROOT" ]]; then
+    DOCKER_CMD+=(-v "$DATA_ROOT:$DATA_ROOT:ro")
+fi
 # Mount the tune file's containing dir read-only so it's visible inside the container
 if [[ -n "$HIPBLASLT_TUNE_FILE" && -e "$HIPBLASLT_TUNE_FILE" ]]; then
     DOCKER_CMD+=(-v "$(dirname "$HIPBLASLT_TUNE_FILE"):$(dirname "$HIPBLASLT_TUNE_FILE"):ro")

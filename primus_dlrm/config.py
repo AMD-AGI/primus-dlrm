@@ -23,6 +23,15 @@ class DataConfig:
     #   "last_x_days" — all events within history_days window
     history_mode: str = "last_l"
 
+    # How many raw events to scan backward when building per-behavior pools.
+    # The dataset reads the last ``scan_window`` events of the user's history
+    # and splits them into listen+/like/skip; ``history_length`` then keeps
+    # the last L of each. Default 500 matches legacy behavior; raising this
+    # gives the per-pool ``last_l`` slice access to a much larger pool of
+    # candidates (important when listen+/like/skip frequencies are imbalanced).
+    # Higher values increase per-sample data-loading cost roughly linearly.
+    scan_window: int = 500
+
     # Time window for "last_x_days" mode (ignored in "last_l" mode)
     history_days: int = 30
 
@@ -328,12 +337,6 @@ class TransformerConfig:
     # Learnable positional embeddings for S-tokens (one per position per pool)
     pos_embed: bool = True
 
-    # Attention implementation:
-    #   "sdpa"  — PyTorch scaled_dot_product_attention (default, works everywhere)
-    #   "fav2"  — FlashAttention-2 (requires flash_attn package)
-    #   "fav4"  — FlashAttention-4 / CuTeDSL (requires flash-attn-4, Blackwell optimized)
-    #   "turbo" — Primus-Turbo flash attention (requires primus_turbo package, ROCm)
-    attention_impl: str = "turbo"
 
 
 
@@ -528,6 +531,31 @@ class TrainConfig:
     # workspace sizing bug in SDPA's backward pass.  Use "fav2" or "turbo"
     # attention when compiling with inductor.
     torch_compile_backend: str = "inductor"
+
+    # --- Jagged / packed transformer execution (no effect on weights) ---
+
+    # Attention backend (mathematically equivalent across choices):
+    #   "sdpa"  — PyTorch scaled_dot_product_attention (default, works everywhere)
+    #   "fav2"  — FlashAttention-2 (requires flash_attn package)
+    #   "fav4"  — FlashAttention-4 / CuTeDSL (Blackwell-optimized)
+    #   "turbo" — Primus-Turbo flash attention (ROCm)
+    attention_impl: str = "turbo"
+
+    # Skip the padded portion of each user's history during attention. Per-pool
+    # real lengths drive cu_seqlens for flash_attn_varlen, so attention compute
+    # scales with sum(real_len^2) instead of B*L^2 — fewer FLOPs per step at
+    # low fill ratios. Set use_pyramid=False; needs an FA-varlen backend.
+    use_jagged_attention: bool = False
+
+    # Apply each per-pool tokenizer Linear on PACKED [N_real, raw_dim] instead
+    # of dense [B, L, raw_dim], avoiding the [B, L_S, d_model] intermediate.
+    # Pure restructuring (no recomputation), 2-6 GB HBM savings at hist=500/1000.
+    pack_tokenizer: bool = False
+
+    # Recompute each transformer block in backward instead of retaining its
+    # activations. Frees the per-layer interleave / FA-output buffers (~30 GB
+    # at hist=1000), unlocking longer history at ~25% extra step time.
+    grad_checkpoint: bool = False
 
     # Weight for in-batch BPR contrastive loss (0.0 = disabled)
     contrastive_weight: float = 0.0

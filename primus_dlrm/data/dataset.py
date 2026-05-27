@@ -7,6 +7,7 @@ import mmap as _mmap_mod
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -141,6 +142,13 @@ class ScoringPair:
     # Hashing collapses the unique cross-product cardinality (which can be far
     # larger than num_embeddings) into the table-row index space.
     cross_ids: dict[str, int] = field(default_factory=dict)
+
+    # Per-pool real (un-padded) lengths, used by jagged attention to build
+    # cu_seqlens. Values in [0, history_length]. Default 0 keeps backward
+    # compat with non-jagged callers (dense attention ignores these fields).
+    hist_lp_len: int = 0
+    hist_like_len: int = 0
+    hist_skip_len: int = 0
 
 
 class FlatEventStore:
@@ -560,6 +568,9 @@ class YambdaTrainDataset(Dataset):
             dislike=1.0 if event_type == DISLIKE_TYPE else 0.0,
             listen_pct=min(played_ratio / 100.0, 1.0) if event_type == LISTEN_TYPE else 0.0,
             cross_ids=cross_ids,
+            hist_lp_len=int(history["lp_len"]),
+            hist_like_len=int(history["like_len"]),
+            hist_skip_len=int(history["skip_len"]),
             **counters_kwargs,
         )
 
@@ -602,10 +613,18 @@ class YambdaTrainDataset(Dataset):
         return out
 
     def _get_split_history(self, flat_pos: int, user_start: int) -> dict:
-        """Scan backward from flat_pos, split events into listen+/like/skip pools."""
+        """Scan backward from flat_pos, split events into listen+/like/skip pools.
+
+        ``scan_window`` controls how far back the dataset looks; ``history_length``
+        controls how many events from each (listen+/like/skip) pool to keep
+        after splitting. With imbalanced behavior frequencies, scan_window must
+        be substantially larger than 3 * history_length to give each pool a fair
+        chance at filling its last-L slice from real events (vs zero padding).
+        """
         L = self.config.data.history_length
+        scan_window = self.config.data.scan_window
         scan_end = flat_pos
-        scan_start = max(user_start, flat_pos - 500)
+        scan_start = max(user_start, flat_pos - scan_window)
 
         item_ids = self.store.flat_item_ids[scan_start:scan_end]
         is_lp = self.store.flat_is_listen_plus[scan_start:scan_end]
@@ -629,10 +648,18 @@ class YambdaTrainDataset(Dataset):
         like_i, like_a, like_al = pad_and_lookup(like_items)
         skip_i, skip_a, skip_al = pad_and_lookup(skip_items)
 
+        # Per-pool actual (real, un-padded) lengths for jagged attention.
+        # Each is in [0, L]; jagged attention uses these to build cu_seqlens
+        # so the FA varlen kernel skips padded positions. Dense path ignores.
+        n_lp = min(len(lp_items), L)
+        n_like = min(len(like_items), L)
+        n_skip = min(len(skip_items), L)
+
         return {
             "lp_items": lp_i, "lp_artists": lp_a, "lp_albums": lp_al,
             "like_items": like_i, "like_artists": like_a, "like_albums": like_al,
             "skip_items": skip_i, "skip_artists": skip_a, "skip_albums": skip_al,
+            "lp_len": n_lp, "like_len": n_like, "skip_len": n_skip,
         }
 
 
@@ -887,37 +914,46 @@ class YambdaEvalDataset(Dataset):
         }
 
 
+def scoring_pair_to_dict(sp: ScoringPair) -> dict[str, Any]:
+    """Flatten a ScoringPair into a per-sample dict.
+
+    ``cross_ids`` is exploded into one entry per spec keyed ``"<name>_id"`` to
+    match ``data.schema.batch_to_feature`` populated by
+    ``Config.expand_cross_features()``. ``None``-valued optional fields
+    (e.g. counter tensors when counters are disabled) are skipped so the
+    downstream stacker doesn't see mixed types.
+    """
+    from dataclasses import fields as dc_fields
+    out: dict[str, Any] = {}
+    for f in dc_fields(sp):
+        val = getattr(sp, f.name)
+        if val is None:
+            continue
+        if f.name == "cross_ids":
+            for cname, cid in val.items():
+                out[f"{cname}_id"] = cid
+        else:
+            out[f.name] = val
+    return out
+
+
+def stack_sample_dicts(samples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+    """Stack per-sample dicts into batched tensors with dtype inference."""
+    out: dict[str, torch.Tensor] = {}
+    for k in samples[0]:
+        vals = [s[k] for s in samples]
+        v0 = vals[0]
+        if isinstance(v0, torch.Tensor):
+            out[k] = torch.stack(vals)
+        elif isinstance(v0, bool):
+            out[k] = torch.tensor(vals, dtype=torch.bool)
+        elif isinstance(v0, float):
+            out[k] = torch.tensor(vals, dtype=torch.float32)
+        elif isinstance(v0, int):
+            out[k] = torch.tensor(vals, dtype=torch.long)
+    return out
+
+
 def collate_to_dict(batch: list[ScoringPair]) -> dict[str, torch.Tensor]:
-    """Collate ScoringPairs into batched tensors."""
-    result = {
-        "hist_lp_item_ids": torch.stack([b.hist_lp_item_ids for b in batch]),
-        "hist_lp_artist_ids": torch.stack([b.hist_lp_artist_ids for b in batch]),
-        "hist_lp_album_ids": torch.stack([b.hist_lp_album_ids for b in batch]),
-        "hist_like_item_ids": torch.stack([b.hist_like_item_ids for b in batch]),
-        "hist_like_artist_ids": torch.stack([b.hist_like_artist_ids for b in batch]),
-        "hist_like_album_ids": torch.stack([b.hist_like_album_ids for b in batch]),
-        "hist_skip_item_ids": torch.stack([b.hist_skip_item_ids for b in batch]),
-        "hist_skip_artist_ids": torch.stack([b.hist_skip_artist_ids for b in batch]),
-        "hist_skip_album_ids": torch.stack([b.hist_skip_album_ids for b in batch]),
-        "uid": torch.tensor([b.uid for b in batch], dtype=torch.long),
-        "item_id": torch.tensor([b.item_id for b in batch], dtype=torch.long),
-        "artist_id": torch.tensor([b.artist_id for b in batch], dtype=torch.long),
-        "album_id": torch.tensor([b.album_id for b in batch], dtype=torch.long),
-        "audio_embed": torch.stack([b.audio_embed for b in batch]),
-        "listen_plus": torch.tensor([b.listen_plus for b in batch], dtype=torch.float32),
-        "like": torch.tensor([b.like for b in batch], dtype=torch.float32),
-        "dislike": torch.tensor([b.dislike for b in batch], dtype=torch.float32),
-        "listen_pct": torch.tensor([b.listen_pct for b in batch], dtype=torch.float32),
-    }
-    if batch[0].user_counters is not None:
-        result["user_counters"] = torch.stack([b.user_counters for b in batch])
-        result["item_counters"] = torch.stack([b.item_counters for b in batch])
-        result["cross_counters"] = torch.stack([b.cross_counters for b in batch])
-    # Cross-feature ids: one tensor per enabled spec, named "<spec.name>_id"
-    # to match data.schema.batch_to_feature populated by expand_cross_features().
-    if batch[0].cross_ids:
-        for name in batch[0].cross_ids:
-            result[f"{name}_id"] = torch.tensor(
-                [b.cross_ids[name] for b in batch], dtype=torch.long,
-            )
-    return result
+    """Collate ScoringPairs into batched tensors via the shared dict path."""
+    return stack_sample_dicts([scoring_pair_to_dict(b) for b in batch])

@@ -7,6 +7,7 @@ import mmap as _mmap_mod
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -913,37 +914,46 @@ class YambdaEvalDataset(Dataset):
         }
 
 
+def scoring_pair_to_dict(sp: ScoringPair) -> dict[str, Any]:
+    """Flatten a ScoringPair into a per-sample dict.
+
+    ``cross_ids`` is exploded into one entry per spec keyed ``"<name>_id"`` to
+    match ``data.schema.batch_to_feature`` populated by
+    ``Config.expand_cross_features()``. ``None``-valued optional fields
+    (e.g. counter tensors when counters are disabled) are skipped so the
+    downstream stacker doesn't see mixed types.
+    """
+    from dataclasses import fields as dc_fields
+    out: dict[str, Any] = {}
+    for f in dc_fields(sp):
+        val = getattr(sp, f.name)
+        if val is None:
+            continue
+        if f.name == "cross_ids":
+            for cname, cid in val.items():
+                out[f"{cname}_id"] = cid
+        else:
+            out[f.name] = val
+    return out
+
+
+def stack_sample_dicts(samples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+    """Stack per-sample dicts into batched tensors with dtype inference."""
+    out: dict[str, torch.Tensor] = {}
+    for k in samples[0]:
+        vals = [s[k] for s in samples]
+        v0 = vals[0]
+        if isinstance(v0, torch.Tensor):
+            out[k] = torch.stack(vals)
+        elif isinstance(v0, bool):
+            out[k] = torch.tensor(vals, dtype=torch.bool)
+        elif isinstance(v0, float):
+            out[k] = torch.tensor(vals, dtype=torch.float32)
+        elif isinstance(v0, int):
+            out[k] = torch.tensor(vals, dtype=torch.long)
+    return out
+
+
 def collate_to_dict(batch: list[ScoringPair]) -> dict[str, torch.Tensor]:
-    """Collate ScoringPairs into batched tensors."""
-    result = {
-        "hist_lp_item_ids": torch.stack([b.hist_lp_item_ids for b in batch]),
-        "hist_lp_artist_ids": torch.stack([b.hist_lp_artist_ids for b in batch]),
-        "hist_lp_album_ids": torch.stack([b.hist_lp_album_ids for b in batch]),
-        "hist_like_item_ids": torch.stack([b.hist_like_item_ids for b in batch]),
-        "hist_like_artist_ids": torch.stack([b.hist_like_artist_ids for b in batch]),
-        "hist_like_album_ids": torch.stack([b.hist_like_album_ids for b in batch]),
-        "hist_skip_item_ids": torch.stack([b.hist_skip_item_ids for b in batch]),
-        "hist_skip_artist_ids": torch.stack([b.hist_skip_artist_ids for b in batch]),
-        "hist_skip_album_ids": torch.stack([b.hist_skip_album_ids for b in batch]),
-        "uid": torch.tensor([b.uid for b in batch], dtype=torch.long),
-        "item_id": torch.tensor([b.item_id for b in batch], dtype=torch.long),
-        "artist_id": torch.tensor([b.artist_id for b in batch], dtype=torch.long),
-        "album_id": torch.tensor([b.album_id for b in batch], dtype=torch.long),
-        "audio_embed": torch.stack([b.audio_embed for b in batch]),
-        "listen_plus": torch.tensor([b.listen_plus for b in batch], dtype=torch.float32),
-        "like": torch.tensor([b.like for b in batch], dtype=torch.float32),
-        "dislike": torch.tensor([b.dislike for b in batch], dtype=torch.float32),
-        "listen_pct": torch.tensor([b.listen_pct for b in batch], dtype=torch.float32),
-    }
-    if batch[0].user_counters is not None:
-        result["user_counters"] = torch.stack([b.user_counters for b in batch])
-        result["item_counters"] = torch.stack([b.item_counters for b in batch])
-        result["cross_counters"] = torch.stack([b.cross_counters for b in batch])
-    # Cross-feature ids: one tensor per enabled spec, named "<spec.name>_id"
-    # to match data.schema.batch_to_feature populated by expand_cross_features().
-    if batch[0].cross_ids:
-        for name in batch[0].cross_ids:
-            result[f"{name}_id"] = torch.tensor(
-                [b.cross_ids[name] for b in batch], dtype=torch.long,
-            )
-    return result
+    """Collate ScoringPairs into batched tensors via the shared dict path."""
+    return stack_sample_dicts([scoring_pair_to_dict(b) for b in batch])

@@ -107,47 +107,18 @@ def collate_pipeline_batch(
     """Collate a list of sample dicts into a PipelineBatch with pre-built KJT.
 
     Each sample is a ``dict[str, Tensor]`` (from ``ScoringPair`` via
-    ``collate_to_dict``, or from ``SyntheticDataset``).  Feature names
+    ``scoring_pair_to_dict``, or from ``SyntheticDataset``).  Feature names
     and KJT construction are driven by the schema — no hardcoded names.
     """
-    from primus_dlrm.data.dataset import ScoringPair
+    from primus_dlrm.data.dataset import (
+        ScoringPair,
+        scoring_pair_to_dict,
+        stack_sample_dicts,
+    )
 
-    # Convert ScoringPairs to dicts if needed
     if batch and isinstance(batch[0], ScoringPair):
-        batch = [_scoring_pair_to_dict(b) for b in batch]
+        batch = [scoring_pair_to_dict(b) for b in batch]
 
-    # Stack per-sample dicts into batched tensors
-    keys = batch[0].keys()
-    tensors: dict[str, torch.Tensor] = {}
-    for k in keys:
-        vals = [b[k] for b in batch]
-        if isinstance(vals[0], torch.Tensor):
-            tensors[k] = torch.stack(vals) if vals[0].dim() > 0 else torch.stack(vals)
-        elif isinstance(vals[0], (int, float)):
-            dtype = torch.float32 if isinstance(vals[0], float) else torch.long
-            tensors[k] = torch.tensor(vals, dtype=dtype)
-
+    tensors = stack_sample_dicts(batch)
     kjt = build_kjt(tensors, config)
     return PipelineBatch(tensors=tensors, unpooled_kjt=kjt)
-
-
-def _scoring_pair_to_dict(sp) -> dict[str, Any]:
-    """Convert a ScoringPair dataclass to a plain dict.
-
-    The ``cross_ids`` dict is exploded into one flat key per cross
-    (``"<spec.name>_id"``) so ``build_kjt`` can look it up via
-    ``data.schema.batch_to_feature``, which uses the same key convention
-    populated by ``Config.expand_cross_features()``.
-    """
-    from dataclasses import fields as dc_fields
-    out: dict[str, Any] = {}
-    for f in dc_fields(sp):
-        val = getattr(sp, f.name)
-        if val is None:
-            continue
-        if f.name == "cross_ids":
-            for cname, cid in val.items():
-                out[f"{cname}_id"] = cid
-        else:
-            out[f.name] = val
-    return out

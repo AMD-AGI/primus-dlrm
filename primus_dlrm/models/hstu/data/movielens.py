@@ -1,16 +1,17 @@
-"""MovieLens canonical preprocessing + DatasetV2 adapter.
+"""Canonical preprocessing + DatasetV2 adapter (ml-1m, ml-20m, amzn-books).
 
-Wraps upstream's ``MovielensDataProcessor`` / ``get_reco_dataset`` so the
-training/eval splits and per-user CSV serialization match upstream byte-for-byte.
+Wraps upstream's ``MovielensDataProcessor`` / ``AmazonDataProcessor`` /
+``get_reco_dataset`` so the training/eval splits and per-user CSV serialization
+match upstream byte-for-byte.
 
 Upstream's preprocessor and ``DatasetV2`` use *relative* paths
 (``tmp/<prefix>/...``, ``<prefix>.zip``) anchored at the current working
 directory. The Docker container in ``scripts/run_hstu_canonical_eval.sh`` runs
 userns-remapped, so the project root is not writable. This adapter ``chdir`` s
 into ``data_root`` (which the launcher chmods 0777) for the duration of the
-preprocess + dataset construction, then restores CWD. The zip file lives under
-``data_root/<prefix>.zip`` already, so upstream's ``download()`` sees it
-without needing a symlink.
+preprocess + dataset construction, then restores CWD. The raw source file lives
+under ``data_root/<prefix>/tmp/<name>`` already, so upstream's ``download()``
+sees it without needing a re-fetch.
 """
 from __future__ import annotations
 
@@ -26,6 +27,17 @@ import torch
 from primus_dlrm.models.hstu._bootstrap import ensure_bootstrapped
 
 logger = logging.getLogger(__name__)
+
+
+# Maps the dataset_name (as used in our YAMLs and as the key in
+# get_common_preprocessors) to the upstream preprocessor's prefix attribute
+# (which is what determines the tmp/<prefix>/ path layout). They differ for
+# amzn-books only (upstream prefix = "amzn_books").
+_PREFIX_FOR_DATASET = {
+    "ml-1m": "ml-1m",
+    "ml-20m": "ml-20m",
+    "amzn-books": "amzn_books",
+}
 
 
 @dataclass
@@ -78,7 +90,7 @@ def prepare_movielens_canonical(
     """Run upstream preprocessing (idempotent) and return DatasetV2 splits.
 
     Args:
-        dataset_name: ``"ml-1m"`` or ``"ml-20m"``.
+        dataset_name: ``"ml-1m"``, ``"ml-20m"``, or ``"amzn-books"``.
         data_root: directory holding ``<prefix>/ratings.dat`` (or
             ``ratings.csv`` for ml-20m) and ``<prefix>.zip``. Must be
             writable by the running process (the upstream preprocessor
@@ -104,22 +116,21 @@ def prepare_movielens_canonical(
     data_root = Path(data_root).resolve()
     data_root.mkdir(parents=True, exist_ok=True)
 
+    prefix = _PREFIX_FOR_DATASET.get(dataset_name, dataset_name)
+
     with _pushd(data_root):
-        _stage_raw_files(data_root, dataset_name)
+        _stage_raw_files(data_root, prefix)
 
         dp = get_common_preprocessors()[dataset_name]
-        train_csv = Path("tmp") / dataset_name / "sasrec_format_by_user_train.csv"
-        test_csv = Path("tmp") / dataset_name / "sasrec_format_by_user_test.csv"
-        main_csv = Path("tmp") / dataset_name / "sasrec_format.csv"
+        main_csv = Path("tmp") / prefix / "sasrec_format.csv"
 
-        if not (train_csv.is_file() and test_csv.is_file() and main_csv.is_file()):
+        if not main_csv.is_file():
             logger.info(f"Running upstream preprocess_rating() for {dataset_name}")
             dp.preprocess_rating()
         else:
             logger.info(
-                f"Reusing existing upstream preprocessed CSVs at "
-                f"{(data_root / train_csv.parent)} "
-                f"(delete to force re-preprocess)"
+                f"Reusing existing upstream preprocessed CSV at "
+                f"{(data_root / main_csv)} (delete to force re-preprocess)"
             )
 
         reco = get_reco_dataset(

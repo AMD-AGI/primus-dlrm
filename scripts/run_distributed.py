@@ -94,6 +94,14 @@ from primus_dlrm.distributed.setup import (
 from primus_dlrm.distributed.wrapper import wrap_model
 from primus_dlrm.evaluation.metrics import evaluate_ranking, evaluate_ranking_peruser
 from primus_dlrm.models.dlrm import DLRMBaseline
+from primus_dlrm.models.hstu import HSTUTransducer
+from primus_dlrm.models.hstu.eval import (
+    RankingMetricSums, evaluate_batch_full_vocab,
+)
+from primus_dlrm.models.hstu.data.movielens import MovieLensSequentialDataset
+from primus_dlrm.models.hstu.data.collate import (
+    collate_sequential_eval, collate_sequential_train,
+)
 from primus_dlrm.training.dist_trainer import DistributedTrainer
 from primus_dlrm.training.runtime import (
     apply_cli_overrides, configure_runtime, log_resolved_config,
@@ -110,6 +118,10 @@ def build_model(config, device=None, meta_device=False):
         )
     elif config.model.model_type == "dlrm":
         return DLRMBaseline(
+            config=config, device=device, meta_device=meta_device,
+        )
+    elif config.model.model_type == "hstu":
+        return HSTUTransducer(
             config=config, device=device, meta_device=meta_device,
         )
     else:
@@ -227,6 +239,91 @@ def _setup_synthetic(config, world_size, rank, pipeline):
     return None, loader
 
 
+def _setup_sequential(config, world_size, rank):
+    """Build dataset + dataloader for sequential (HSTU canonical) mode.
+
+    Returns (dataset, train_loader, eval_dataset). eval_dataset may be None
+    if this rank is not main.
+    """
+    sd = config.data.sequential
+    per_gpu_batch = config.train.batch_size // world_size
+
+    train_ds = MovieLensSequentialDataset(
+        dataset_name=sd.dataset_name,
+        data_root=sd.data_path,
+        max_sequence_length=sd.max_sequence_length,
+        split="train",
+    )
+    sampler = DistributedSampler(
+        train_ds, num_replicas=world_size, rank=rank,
+        shuffle=config.train.shuffle,
+    )
+    collate_fn = partial(
+        collate_sequential_train, max_sequence_length=sd.max_sequence_length,
+    )
+    loader = DataLoader(
+        train_ds,
+        batch_size=per_gpu_batch,
+        sampler=sampler,
+        num_workers=config.data.num_workers,
+        collate_fn=collate_fn,
+        pin_memory=True,
+        drop_last=True,
+        prefetch_factor=config.data.prefetch_factor if config.data.num_workers > 0 else None,
+        persistent_workers=config.data.num_workers > 0,
+    )
+
+    eval_ds = None
+    if is_main_process():
+        eval_ds = MovieLensSequentialDataset(
+            dataset_name=sd.dataset_name,
+            data_root=sd.data_path,
+            max_sequence_length=sd.max_sequence_length,
+            split="eval",
+        )
+    return train_ds, loader, eval_ds
+
+
+def _make_full_vocab_eval_fn(eval_dataset, config):
+    """Return an eval_fn(model, device) -> metrics dict for HSTU full-vocab ranking."""
+    sd = config.data.sequential
+    eval_batch = max(1, config.train.batch_size // 4)
+    collate_fn = partial(
+        collate_sequential_eval, max_sequence_length=sd.max_sequence_length,
+    )
+
+    def _eval(model, device):
+        loader = DataLoader(
+            eval_dataset,
+            batch_size=eval_batch,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            drop_last=False,
+        )
+        inner = model.module if hasattr(model, "module") else model
+        item_w = inner.item_embedding.weight
+        totals = RankingMetricSums()
+        for batch in loader:
+            batch = {
+                k: v.to(device) if isinstance(v, torch.Tensor) else v
+                for k, v in batch.items()
+            }
+            preds = inner(batch)
+            partial_sums = evaluate_batch_full_vocab(
+                seq_embeddings=preds["seq_embeddings"],
+                valid_mask=preds["valid_mask"],
+                target_ids=batch["target_ids"],
+                past_ids=batch["past_ids"],
+                item_embedding_weight=item_w,
+            )
+            totals.add(partial_sums)
+        return totals.as_dict()
+
+    return _eval
+
+
 def _setup_real_data(config, paths, world_size, rank, pipeline):
     """Build dataset and dataloader for real Yambda data."""
     import time as _time
@@ -332,13 +429,33 @@ def main():
         logging.getLogger().addHandler(fh)
 
     use_synthetic = config.data.synthetic.enabled
+    use_sequential = config.data.format == "sequential"
     use_dmp = args.dense_strategy == "dmp"
     # Multi-GPU DMP needs meta device so the planner can materialize shards.
     # Single-GPU DMP builds directly on GPU (no sharding needed).
     use_meta = use_dmp and world_size > 1
     build_device = torch.device("cpu") if use_meta else device
 
-    if use_synthetic:
+    seq_eval_dataset = None
+    if use_sequential:
+        train_dataset, train_loader, seq_eval_dataset = _setup_sequential(
+            config, world_size, rank,
+        )
+        # Inject the *actual* item-vocab size from the loaded dataset so the
+        # HSTU embedding table is correctly sized; canonical defaults
+        # (3706 ML-1M, 26744 ML-20M) match modern preprocessing but we want
+        # the source of truth to be the dataset itself.
+        from primus_dlrm.config import EmbeddingTableConfig
+        if not config.model.embedding_tables:
+            config.model.embedding_tables = [
+                EmbeddingTableConfig(
+                    name="item",
+                    features=["past_ids"],
+                    num_embeddings=train_dataset.num_items,
+                    embedding_dim=config.model.hstu.d_model,
+                )
+            ]
+    elif use_synthetic:
         train_dataset, train_loader = _setup_synthetic(
             config, world_size, rank, args.pipeline,
         )
@@ -383,24 +500,30 @@ def main():
     # Eval function (rank 0 only, unless skipped; always skipped for synthetic)
     eval_fn = None
     if not args.skip_eval and not use_synthetic and is_main_process():
-        eval_dataset = YambdaEvalDataset(config, paths)
-        pop = eval_dataset.item_popularity
-        candidate_items = np.argsort(-pop)[:5000]
+        if use_sequential:
+            eval_fn = _make_full_vocab_eval_fn(seq_eval_dataset, config)
+        else:
+            eval_dataset = YambdaEvalDataset(config, paths)
+            pop = eval_dataset.item_popularity
+            candidate_items = np.argsort(-pop)[:5000]
 
-        eval_task = active_tasks[0] if active_tasks else "task0"
+            active_tasks = [
+                k for k, v in config.train.loss_weights.items() if v > 0
+            ]
+            eval_task = active_tasks[0] if active_tasks else "task0"
 
-        def _eval(m, dev):
-            rg = evaluate_ranking(
-                m, eval_dataset, dev, candidate_item_ids=candidate_items,
-                ks=[10, 50, 100], task=eval_task,
-            )
-            rp = evaluate_ranking_peruser(
-                m, eval_dataset, dev, ks=[10, 50, 100],
-                task=eval_task, top_n=100,
-            )
-            return {"global": rg, "peruser": rp}
+            def _eval(m, dev):
+                rg = evaluate_ranking(
+                    m, eval_dataset, dev, candidate_item_ids=candidate_items,
+                    ks=[10, 50, 100], task=eval_task,
+                )
+                rp = evaluate_ranking_peruser(
+                    m, eval_dataset, dev, ks=[10, 50, 100],
+                    task=eval_task, top_n=100,
+                )
+                return {"global": rg, "peruser": rp}
 
-        eval_fn = _eval
+            eval_fn = _eval
 
     barrier()
 

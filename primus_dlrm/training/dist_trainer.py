@@ -230,7 +230,10 @@ def _create_dense_optimizer(params: list, tc) -> torch.optim.Optimizer:
         return DistributedShampoo(params, **shampoo_kwargs)
 
     elif tc.dense_optimizer == "adamw":
-        return AdamW(params, lr=tc.lr, weight_decay=tc.weight_decay)
+        return AdamW(
+            params, lr=tc.lr, betas=tc.adamw_betas,
+            weight_decay=tc.weight_decay,
+        )
     
     raise ValueError(
         f"Unknown dense_optimizer='{tc.dense_optimizer}'. "
@@ -331,10 +334,28 @@ class DistributedTrainer:
             self.optimizer, [warmup, cosine], milestones=[tc.warmup_steps],
         )
 
-        self.loss_fn = MultiTaskLoss(
-            weights=tc.loss_weights,
-            regression_tasks=tc.regression_tasks,
-        )
+        if tc.loss_type == "sampled_softmax":
+            from primus_dlrm.models.hstu.losses import SampledSoftmaxLoss
+            ss = tc.sampled_softmax
+            inner = _unwrap(self.model)
+            num_items = getattr(inner, "num_items", None)
+            if num_items is None:
+                raise ValueError(
+                    "sampled_softmax loss requires the model to expose "
+                    "`num_items`; HSTUTransducer does this automatically."
+                )
+            self.loss_fn = SampledSoftmaxLoss(
+                num_items=num_items,
+                num_negatives=ss.num_negatives,
+                temperature=ss.temperature,
+                collision_logit=ss.collision_logit,
+                sampling_strategy=ss.sampling_strategy,
+            )
+        else:
+            self.loss_fn = MultiTaskLoss(
+                weights=tc.loss_weights,
+                regression_tasks=tc.regression_tasks,
+            )
 
         self.use_amp = tc.bf16
         # GradScaler improves BF16 gradient precision by scaling loss before
@@ -426,6 +447,15 @@ class DistributedTrainer:
         Must be called inside torch.amp.autocast context.
         Returns (total_loss, task_losses) with total_loss as a GPU tensor.
         """
+        if self.config.train.loss_type == "sampled_softmax":
+            preds = self.model(batch_dict)
+            inner = _unwrap(self.model)
+            total_loss, task_losses = self.loss_fn(
+                preds, labels=None,
+                item_embedding_weight=inner.item_embedding.weight,
+            )
+            return total_loss, task_losses
+
         if self.use_contrastive:
             inner = self.model.module if hasattr(self.model, "module") else self.model
             preds, cross_scores = inner.forward_with_cross_scores(

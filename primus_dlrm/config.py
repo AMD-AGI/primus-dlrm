@@ -69,6 +69,16 @@ class DataConfig:
     # When a string, the file is loaded and parsed during Config.load().
     schema: SchemaConfig | str = field(default_factory=lambda: SchemaConfig())
 
+    # Dataset format selector:
+    #   "scoring_pair" — Yambda flat (user, item) scoring pairs (default).
+    #   "sequential"   — single per-user item sequence (canonical HSTU mode).
+    # Switching to "sequential" also switches the loss / optimizer / eval as
+    # a coherent unit; see ``train.loss_type`` and ``Config.validate_canonical_mode``.
+    format: str = "scoring_pair"
+
+    # Sequential dataset config (used only when format == "sequential").
+    sequential: SequentialDataConfig = field(default_factory=lambda: SequentialDataConfig())
+
 
 # ---------------------------------------------------------------------------
 # Feature schema configuration (YAML-driven)
@@ -306,6 +316,83 @@ class SyntheticDataConfig:
     sparse_len_max: int = 0
 
 
+@dataclass
+class SequentialDataConfig:
+    """Sequential (next-item) dataset config for canonical HSTU training.
+
+    Used only when ``data.format == "sequential"``. Selects the canonical
+    MovieLens dataset and the right-padded autoregressive collation.
+    """
+
+    # Canonical dataset name: "ml-1m" | "ml-20m".
+    dataset_name: str = "ml-1m"
+
+    # Root directory containing ratings.dat / ratings.csv (canonical layout).
+    data_path: str = "data/movielens"
+
+    # Maximum per-user sequence length. Sequences longer than this are
+    # truncated to the most recent ``max_sequence_length`` items; shorter
+    # sequences are right-padded with id 0.
+    max_sequence_length: int = 200
+
+    # Filter users / items with fewer than this many interactions (canonical
+    # uses 5 for both ML-1M and ML-20M).
+    min_interactions: int = 5
+
+    # Eval cadence in training batches (canonical eval_interval).
+    eval_interval: int = 100
+
+    # Number of eval batches for partial eval at the eval_interval cadence.
+    partial_eval_num_iters: int = 32
+
+
+
+@dataclass
+class HSTUConfig:
+    """HSTU (Hierarchical Sequential Transduction Unit) hyperparameters.
+
+    Canonical reference: meta-recsys/generative-recommenders. Defaults match
+    the MovieLens-1M canonical config (dim 50, 2 heads, dqk=dv=25, 8 blocks,
+    dropout 0.2). Override in YAML for ML-20M (dim 256, 8 heads, dqk=dv=32,
+    16 blocks).
+    """
+
+    # Token / output embedding dim (= "embedding_dim" in canonical).
+    d_model: int = 50
+
+    # Number of attention heads.
+    num_heads: int = 2
+
+    # Per-head Q/K dim (canonical "dqk").
+    attention_dim: int = 25
+
+    # Per-head V dim (canonical "dv").
+    hidden_dim: int = 25
+
+    # Number of stacked STU blocks.
+    n_layers: int = 8
+
+    # Dropout on the gated output before the output linear (canonical
+    # linear_dropout_rate, applied per-block).
+    dropout: float = 0.2
+
+    # LayerNorm epsilon (canonical uses 1e-6, NOT torch default 1e-5).
+    layer_norm_eps: float = 1.0e-6
+
+    # std for the fused UVQK linear weight init (canonical normal(0, 0.02)).
+    # Also used for the item embedding table (truncated_normal at +/-2 sigma).
+    init_std: float = 0.02
+
+    # Number of log-bucketed time-delta buckets in the relative bias.
+    num_time_buckets: int = 128
+
+    # Maximum sequence length the relative position bias supports.
+    # Must match the sequential dataset's max_sequence_length.
+    max_seq_len: int = 200
+
+    # Add the RelativeBucketedTimeAndPositionBasedBias to attention scores.
+    use_relative_time_pos_bias: bool = True
+
 
 @dataclass
 class TransformerConfig:
@@ -385,6 +472,9 @@ class ModelConfig:
     # Transformer hyperparameters (used when model_type="onetrans")
     transformer: TransformerConfig = field(default_factory=TransformerConfig)
 
+    # HSTU hyperparameters (used when model_type="hstu")
+    hstu: HSTUConfig = field(default_factory=HSTUConfig)
+
     def resolved_embedding_tables(self) -> list[EmbeddingTableConfig]:
         """Return embedding tables with embedding_dim resolved to model default."""
         D = self.embedding_dim
@@ -399,6 +489,30 @@ class ModelConfig:
             for t in self.embedding_tables
         ]
 
+
+
+@dataclass
+class SampledSoftmaxConfig:
+    """Sampled-softmax loss config for canonical HSTU training.
+
+    Used only when ``train.loss_type == "sampled_softmax"``. Defaults match
+    the canonical generative-recommenders config (128 uniform local negatives,
+    temperature 0.05, collision logit -5e4).
+    """
+
+    # Number of negative samples drawn per positive supervision position.
+    num_negatives: int = 128
+
+    # Temperature divisor applied to both positive and negative logits.
+    temperature: float = 0.05
+
+    # Logit assigned to a sampled negative that collides with the positive id.
+    # The canonical -5e4 effectively zeros that negative's softmax weight.
+    collision_logit: float = -5.0e4
+
+    # Negative sampling strategy:
+    #   "uniform" — torch.randint over [0, num_items)  (canonical "local")
+    sampling_strategy: str = "uniform"
 
 
 @dataclass
@@ -484,6 +598,19 @@ class TrainConfig:
 
     # Tasks that use MSE loss instead of BCE. All other tasks use BCE.
     regression_tasks: list[str] = field(default_factory=list)
+
+    # Loss family selector:
+    #   "multitask"       — MultiTaskLoss over loss_weights (default; Yambda).
+    #   "sampled_softmax" — SampledSoftmaxLoss against the item embedding table
+    #                       (canonical HSTU; requires data.format=sequential).
+    loss_type: str = "multitask"
+
+    # Sampled-softmax config (used only when loss_type == "sampled_softmax").
+    sampled_softmax: SampledSoftmaxConfig = field(default_factory=SampledSoftmaxConfig)
+
+    # AdamW betas. Default (0.9, 0.999) matches torch AdamW default.
+    # Canonical HSTU uses (0.9, 0.98).
+    adamw_betas: tuple[float, float] = (0.9, 0.999)
 
     # Dense optimizer: "adamw" or "shampoo"
     # Shampoo is a 2nd-order optimizer that uses matrix preconditioning
@@ -759,6 +886,39 @@ class Config:
         self._cross_registered = registered
         return expanded
 
+    def validate_canonical_mode(self) -> None:
+        """Enforce the canonical HSTU training combination as a coherent unit.
+
+        Canonical HSTU requires sequential data + sampled-softmax loss + AdamW.
+        Mixing partial combinations silently runs the wrong pipeline; fail loud.
+        """
+        is_hstu = self.model.model_type == "hstu"
+        is_seq = self.data.format == "sequential"
+        if is_hstu and not is_seq:
+            raise ValueError(
+                "model.model_type='hstu' requires data.format='sequential' "
+                "(canonical HSTU training). Got data.format="
+                f"{self.data.format!r}."
+            )
+        if is_seq and not is_hstu:
+            raise ValueError(
+                "data.format='sequential' is only supported with "
+                "model.model_type='hstu'."
+            )
+        if is_hstu:
+            if self.train.loss_type != "sampled_softmax":
+                raise ValueError(
+                    "model.model_type='hstu' requires "
+                    "train.loss_type='sampled_softmax', got "
+                    f"{self.train.loss_type!r}."
+                )
+            if self.train.dense_optimizer != "adamw":
+                raise ValueError(
+                    "model.model_type='hstu' requires "
+                    "train.dense_optimizer='adamw', got "
+                    f"{self.train.dense_optimizer!r}."
+                )
+
     def save(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -795,6 +955,8 @@ class Config:
         # mutations land on the right object.
         config.expand_cross_features()
 
+        config.validate_canonical_mode()
+
         return config
 
 
@@ -808,10 +970,12 @@ def _from_dict(dc_cls: type, raw: dict[str, Any]) -> Any:
     if not _DC_REGISTRY:
         for cls in (
             DataConfig, ModelConfig, TrainConfig, TransformerConfig,
+            HSTUConfig,
             DistributedConfig, EmbeddingShardingConfig, TopologyConfig,
             FeatureConfig, SchemaConfig, EmbeddingTableConfig,
             TableShardingSpec,
-            SyntheticDataConfig,
+            SyntheticDataConfig, SequentialDataConfig,
+            SampledSoftmaxConfig,
             DenseFeatureSpec, ScalarFeatureSpec,
             CrossFeatureSpec,
         ):

@@ -95,13 +95,7 @@ from primus_dlrm.distributed.wrapper import wrap_model
 from primus_dlrm.evaluation.metrics import evaluate_ranking, evaluate_ranking_peruser
 from primus_dlrm.models.dlrm import DLRMBaseline
 from primus_dlrm.models.hstu import HSTUTransducer
-from primus_dlrm.models.hstu.research.data.eval import (
-    RankingMetricSums, evaluate_batch_full_vocab,
-)
-from primus_dlrm.models.hstu.research.data.movielens import MovieLensSequentialDataset
-from primus_dlrm.models.hstu.research.data.reco_dataset import (
-    collate_sequential_eval, collate_sequential_train,
-)
+from primus_dlrm.models.hstu.data import prepare_movielens_canonical
 from primus_dlrm.training.dist_trainer import DistributedTrainer
 from primus_dlrm.training.runtime import (
     apply_cli_overrides, configure_runtime, log_resolved_config,
@@ -110,8 +104,13 @@ from primus_dlrm.training.tracer import parse_trace_ranks
 from primus_dlrm.models.onetrans import OneTransModel
 
 
-def build_model(config, device=None, meta_device=False):
-    """Build a model from config."""
+def build_model(config, device=None, meta_device=False, dataset_meta=None):
+    """Build a model from config.
+
+    ``dataset_meta`` is an optional dict supplying canonical-data quantities
+    (``max_item_id``, ``all_item_ids``) that the HSTU wrapper needs from the
+    upstream preprocessor and that can't be derived from config alone.
+    """
     if config.model.model_type == "onetrans":
         return OneTransModel(
             config=config, device=device, meta_device=meta_device,
@@ -123,6 +122,7 @@ def build_model(config, device=None, meta_device=False):
     elif config.model.model_type == "hstu":
         return HSTUTransducer(
             config=config, device=device, meta_device=meta_device,
+            dataset_meta=dataset_meta,
         )
     else:
         raise ValueError(f"Invalid model type: {config.model.model_type}")
@@ -242,55 +242,59 @@ def _setup_synthetic(config, world_size, rank, pipeline):
 def _setup_sequential(config, world_size, rank):
     """Build dataset + dataloader for sequential (HSTU canonical) mode.
 
-    Returns (dataset, train_loader, eval_dataset). eval_dataset may be None
-    if this rank is not main.
+    Uses upstream's preprocessing + DatasetV2 directly (via the Primus
+    adapter in primus_dlrm.models.hstu.data). The dataset object returned in
+    slot 0 carries `num_items` / `all_item_ids` for downstream wiring.
+
+    Returns (canonical_bundle, train_loader, eval_dataset). eval_dataset may
+    be None if this rank is not main.
     """
     sd = config.data.sequential
     per_gpu_batch = config.train.batch_size // world_size
 
-    train_ds = MovieLensSequentialDataset(
+    canonical = prepare_movielens_canonical(
         dataset_name=sd.dataset_name,
         data_root=sd.data_path,
         max_sequence_length=sd.max_sequence_length,
-        split="train",
     )
+    train_ds = canonical.train_dataset
     sampler = DistributedSampler(
         train_ds, num_replicas=world_size, rank=rank,
         shuffle=config.train.shuffle,
-    )
-    collate_fn = partial(
-        collate_sequential_train, max_sequence_length=sd.max_sequence_length,
     )
     loader = DataLoader(
         train_ds,
         batch_size=per_gpu_batch,
         sampler=sampler,
         num_workers=config.data.num_workers,
-        collate_fn=collate_fn,
         pin_memory=True,
         drop_last=True,
         prefetch_factor=config.data.prefetch_factor if config.data.num_workers > 0 else None,
         persistent_workers=config.data.num_workers > 0,
     )
 
-    eval_ds = None
-    if is_main_process():
-        eval_ds = MovieLensSequentialDataset(
-            dataset_name=sd.dataset_name,
-            data_root=sd.data_path,
-            max_sequence_length=sd.max_sequence_length,
-            split="eval",
-        )
-    return train_ds, loader, eval_ds
+    eval_ds = canonical.eval_dataset if is_main_process() else None
+    return canonical, loader, eval_ds
 
 
-def _make_full_vocab_eval_fn(eval_dataset, config):
-    """Return an eval_fn(model, device) -> metrics dict for HSTU full-vocab ranking."""
+def _make_full_vocab_eval_fn(canonical, eval_dataset, config):
+    """Return an eval_fn(model, device) -> metrics dict for HSTU full-vocab ranking.
+
+    Wraps upstream's ``get_eval_state`` + ``eval_metrics_v2_from_tensors``
+    over the vendored ``DatasetV2`` eval split.
+    """
+    from primus_dlrm.models.hstu._bootstrap import ensure_bootstrapped
+    ensure_bootstrapped()
+    from generative_recommenders.research.data.eval import (
+        eval_metrics_v2_from_tensors, get_eval_state,
+    )
+    from generative_recommenders.research.indexing.utils import get_top_k_module
+    from generative_recommenders.research.modeling.sequential.features import (
+        movielens_seq_features_from_row,
+    )
+
     sd = config.data.sequential
     eval_batch = max(1, config.train.batch_size // 4)
-    collate_fn = partial(
-        collate_sequential_eval, max_sequence_length=sd.max_sequence_length,
-    )
 
     def _eval(model, device):
         loader = DataLoader(
@@ -298,28 +302,56 @@ def _make_full_vocab_eval_fn(eval_dataset, config):
             batch_size=eval_batch,
             shuffle=False,
             num_workers=0,
-            collate_fn=collate_fn,
             pin_memory=True,
             drop_last=False,
         )
         inner = model.module if hasattr(model, "module") else model
-        item_w = inner.item_embedding.weight
-        totals = RankingMetricSums()
+        upstream_hstu = inner.hstu
+        eval_state = get_eval_state(
+            model=upstream_hstu,
+            all_item_ids=canonical.all_item_ids,
+            negatives_sampler=inner._negatives_sampler,
+            top_k_module_fn=lambda item_embeddings, item_ids: get_top_k_module(
+                top_k_method="MIPSBruteForceTopK",
+                model=upstream_hstu,
+                item_embeddings=item_embeddings,
+                item_ids=item_ids,
+            ),
+            device=device,
+        )
+        sums: dict[str, float] = {}
+        count = 0
+        max_output_length = config.model.hstu.max_output_len + 1
+        # Upstream emits lowercase keys (hr@K / ndcg@K / mrr). Remap to the
+        # uppercase keys the comparator (scripts/compare_hstu_metrics.py) and
+        # the trainer log line consume. The 6 metrics tracked vs the
+        # generative-recommenders README are HR/NDCG @ 10/50/200.
+        WANTED_KEYS = {
+            "hr@10": "HR@10", "hr@50": "HR@50", "hr@200": "HR@200",
+            "ndcg@10": "NDCG@10", "ndcg@50": "NDCG@50", "ndcg@200": "NDCG@200",
+            "mrr": "MRR",
+        }
         for batch in loader:
-            batch = {
-                k: v.to(device) if isinstance(v, torch.Tensor) else v
-                for k, v in batch.items()
-            }
-            preds = inner(batch)
-            partial_sums = evaluate_batch_full_vocab(
-                seq_embeddings=preds["seq_embeddings"],
-                valid_mask=preds["valid_mask"],
-                target_ids=batch["target_ids"],
-                past_ids=batch["past_ids"],
-                item_embedding_weight=item_w,
+            seq_features, target_ids, target_ratings = movielens_seq_features_from_row(
+                batch, device=device, max_output_length=max_output_length,
             )
-            totals.add(partial_sums)
-        return totals.as_dict()
+            metrics = eval_metrics_v2_from_tensors(
+                eval_state,
+                upstream_hstu,
+                seq_features,
+                target_ids=target_ids,
+                target_ratings=target_ratings,
+            )
+            count += int(target_ids.size(0))
+            for k, v in metrics.items():
+                if k not in WANTED_KEYS or v.numel() == 0:
+                    continue
+                sums[WANTED_KEYS[k]] = sums.get(WANTED_KEYS[k], 0.0) + float(
+                    v.float().sum().item()
+                )
+        out = {k: (s / max(count, 1)) for k, s in sums.items()}
+        out["num_users"] = count
+        return out
 
     return _eval
 
@@ -437,21 +469,23 @@ def main():
     build_device = torch.device("cpu") if use_meta else device
 
     seq_eval_dataset = None
+    seq_canonical = None
     if use_sequential:
-        train_dataset, train_loader, seq_eval_dataset = _setup_sequential(
+        seq_canonical, train_loader, seq_eval_dataset = _setup_sequential(
             config, world_size, rank,
         )
-        # Inject the *actual* item-vocab size from the loaded dataset so the
-        # HSTU embedding table is correctly sized; canonical defaults
-        # (3706 ML-1M, 26744 ML-20M) match modern preprocessing but we want
-        # the source of truth to be the dataset itself.
+        train_dataset = seq_canonical.train_dataset
+        # Inject the *actual* item-vocab size from the upstream preprocessor
+        # (ML-1M expected_max_item_id == 3952; ML-20M == 131262). The
+        # embedding table is sized to max_item_id + 1 so id 0 (padding) and
+        # all real ids fit.
         from primus_dlrm.config import EmbeddingTableConfig
         if not config.model.embedding_tables:
             config.model.embedding_tables = [
                 EmbeddingTableConfig(
                     name="item",
                     features=["past_ids"],
-                    num_embeddings=train_dataset.num_items,
+                    num_embeddings=seq_canonical.max_item_id + 1,
                     embedding_dim=config.model.hstu.d_model,
                 )
             ]
@@ -468,10 +502,17 @@ def main():
     if is_main_process():
         logger.info("Building model...")
 
+    dataset_meta = None
+    if use_sequential and seq_canonical is not None:
+        dataset_meta = {
+            "max_item_id": seq_canonical.max_item_id,
+            "all_item_ids": list(seq_canonical.all_item_ids),
+        }
     model = build_model(
         config=config,
         device=build_device,
         meta_device=use_meta,
+        dataset_meta=dataset_meta,
     )
 
     if use_dmp:
@@ -501,7 +542,7 @@ def main():
     eval_fn = None
     if not args.skip_eval and not use_synthetic and is_main_process():
         if use_sequential:
-            eval_fn = _make_full_vocab_eval_fn(seq_eval_dataset, config)
+            eval_fn = _make_full_vocab_eval_fn(seq_canonical, seq_eval_dataset, config)
         else:
             eval_dataset = YambdaEvalDataset(config, paths)
             pop = eval_dataset.item_popularity

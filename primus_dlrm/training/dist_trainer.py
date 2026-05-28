@@ -350,24 +350,10 @@ class DistributedTrainer:
             )
 
         if tc.loss_type == "sampled_softmax":
-            from primus_dlrm.models.hstu.research.modeling.sequential.autoregressive_losses import (
-                SampledSoftmaxLoss,
-            )
-            ss = tc.sampled_softmax
-            inner = _unwrap(self.model)
-            num_items = getattr(inner, "num_items", None)
-            if num_items is None:
-                raise ValueError(
-                    "sampled_softmax loss requires the model to expose "
-                    "`num_items`; HSTUTransducer does this automatically."
-                )
-            self.loss_fn = SampledSoftmaxLoss(
-                num_items=num_items,
-                num_negatives=ss.num_negatives,
-                temperature=ss.temperature,
-                collision_logit=ss.collision_logit,
-                sampling_strategy=ss.sampling_strategy,
-            )
+            # The HSTU wrapper holds upstream's SampledSoftmaxLoss internally
+            # and returns (loss, task_losses) directly from forward(). No
+            # external loss_fn needed for this path.
+            self.loss_fn = None
         else:
             self.loss_fn = MultiTaskLoss(
                 weights=tc.loss_weights,
@@ -465,12 +451,8 @@ class DistributedTrainer:
         Returns (total_loss, task_losses) with total_loss as a GPU tensor.
         """
         if self.config.train.loss_type == "sampled_softmax":
-            preds = self.model(batch_dict)
-            inner = _unwrap(self.model)
-            total_loss, task_losses = self.loss_fn(
-                preds, labels=None,
-                item_embedding_weight=inner.item_embedding.weight,
-            )
+            # HSTU wrapper returns (loss, task_losses) directly.
+            total_loss, task_losses = self.model(batch_dict)
             return total_loss, task_losses
 
         if self.use_contrastive:

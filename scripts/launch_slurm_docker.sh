@@ -404,6 +404,10 @@ if [ "'"$PLATFORM"'" = "amd" ]; then
     # xxhash is required for cross-feature hashing (data.cross_features in YAML).
     # Cheap dep, harmless when no crosses are configured.
     pip install --no-cache-dir polars-u64-idx pyarrow pyyaml tqdm datasets pytest psutil numba xxhash 2>&1 | tail -3
+    # fbgemm-gpu (ROCm build) provides the jagged-tensor ops the HSTU research
+    # path calls (jagged_to_padded_dense, dense_to_jagged, asynchronous_complete_cumsum).
+    # Hard requirement — _bootstrap.ensure_bootstrapped() fails fast if missing.
+    pip install --no-cache-dir fbgemm-gpu --index-url https://download.pytorch.org/whl/rocm7.1 2>&1 | tail -3
 else
     pip install /workspace/dlrm/pip_cache/fbgemm_gpu_nightly-2026.4.29-cp312-cp312-linux_x86_64.whl 2>&1 | tail -3
     pip install --no-deps torchrec==1.4.0 2>&1 | tail -3

@@ -10,7 +10,29 @@
 
 # --- Step 1: Install PyTorch + ROCm (run these first) ---
 # pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm7.1
-# pip install fbgemm-gpu --index-url https://download.pytorch.org/whl/rocm7.1
+# fbgemm-gpu — required for HSTU canonical training (jagged-tensor ops:
+# jagged_to_padded_dense, dense_to_jagged, asynchronous_complete_cumsum).
+# Two install paths depending on whether your torch ABI matches the wheel:
+#
+#   A. Pip wheel (fast, only works if ABI-compatible with your torch build):
+#      pip install fbgemm-gpu --index-url https://download.pytorch.org/whl/rocm7.1
+#      Verify with:
+#        python3 -c "import fbgemm_gpu, torch; \
+#          torch.ops.fbgemm.asynchronous_complete_cumsum(torch.tensor([1,2,3]))"
+#      If this fails with `undefined symbol _ZN3c104cuda20CUDACachingAllocator...`
+#      or any OSError on import, the wheel is ABI-incompatible — use path B.
+#
+#   B. Source build (works on any torch, ~20-40 min on MI300/MI350):
+#      pip install cmake ninja scikit-build
+#      git clone --recursive --depth 1 https://github.com/pytorch/FBGEMM.git
+#      cd FBGEMM/fbgemm_gpu
+#      pip install -r requirements.txt
+#      export PYTORCH_ROCM_ARCH="gfx942"   # MI300/MI350; add gfx950 for MI355X
+#      python3 setup.py bdist_wheel --build-variant=rocm
+#      pip install dist/*.whl
+#
+# scripts/run_hstu_canonical_eval.sh does this automatically inside the
+# container: probes wheel first, falls back to source build.
 # pip install torchrec
 
 # --- Step 2: Install remaining deps (this file) ---

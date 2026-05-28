@@ -393,6 +393,32 @@ class HSTUConfig:
     # Add the RelativeBucketedTimeAndPositionBasedBias to attention scores.
     use_relative_time_pos_bias: bool = True
 
+    # Which vendored upstream HSTU implementation to use:
+    #   "research" — pure PyTorch + fbgemm (paper-style; default; only path
+    #                validated on ROCm).
+    #   "modules"  — Triton + custom HSTU CUDA kernels (production-style;
+    #                lazy-imported; raises a clear error if the kernels are
+    #                unavailable).
+    implementation: str = "research"
+
+    # Number of extra "look-ahead" output positions appended to the sequence
+    # (upstream gin: gr_output_length). The training-time scatter writes the
+    # target id at the position immediately after the last historical item,
+    # which produces a single AR supervision pair per user. Canonical = 0.
+    max_output_len: int = 0
+
+    # Dropout on attention weights (separate from `dropout`, which is
+    # linear_dropout_rate). Canonical = 0.
+    attn_dropout_rate: float = 0.0
+
+    # HSTU normalization strategy: one of "rel_bias", "rel_bias_v2",
+    # "softmax", "softmax_rel_bias", "rel_bias_grouped". Canonical = "rel_bias".
+    normalization: str = "rel_bias"
+
+    # UVQK linear projection variant: "uvqk", "uvqk_rel_bias", "uvqk_v2".
+    # Canonical = "uvqk".
+    linear_config: str = "uvqk"
+
 
 @dataclass
 class TransformerConfig:

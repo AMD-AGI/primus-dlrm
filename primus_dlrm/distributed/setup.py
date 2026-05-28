@@ -27,6 +27,18 @@ def init_distributed(backend: str = "nccl") -> None:
         logger.info("No RANK env var -- running in single-process mode.")
         return
 
+    # Single-process (nproc_per_node=1 / WORLD_SIZE=1): skip NCCL init entirely.
+    # There's no peer to talk to, but NCCL still probes NICs at init time and
+    # has been observed to pick an unreachable interface on shared nodes
+    # (e.g. socketPollConnect to 192.168.x.x -> "No route to host"), erroring
+    # out before any real work starts.
+    if int(os.environ.get("WORLD_SIZE", "1")) == 1:
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        logger.info("WORLD_SIZE=1 -- skipping NCCL init; running single-process.")
+        return
+
     from datetime import timedelta
     dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
     local_rank = int(os.environ.get("LOCAL_RANK", 0))

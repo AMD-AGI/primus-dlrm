@@ -6,6 +6,7 @@ dist/
 build/
 data/
 !primus_dlrm/data/
+!primus_dlrm/models/hstu/research/data/
 *.pt
 *.pth
 runs/

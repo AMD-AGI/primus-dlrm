@@ -1,20 +1,14 @@
-"""Sampled-softmax loss for canonical HSTU training.
+"""Sampled-softmax loss for canonical HSTU training (mirrors upstream
+``generative_recommenders/research/modeling/sequential/autoregressive_losses.py``).
 
-Reimplementation of the canonical generative-recommenders sampled-softmax:
-  - Per-position, draw K uniform negatives from [1, num_items+1)  (i.e. the
-    valid item id range; never id 0 which is the padding row).
-  - L2-normalize the positive and negative item embeddings before scoring
-    (canonical ``item_l2_norm=True``, eps=1e-6 from the ML-1M gin).
-    The query has already been L2-normalized in the transducer's output
-    postproc, so the dot product is effectively a cosine similarity.
-  - Replace collisions with the positive id by a large-negative logit so they
-    contribute ~0 weight in the softmax.
-  - Positive logit and negative logits both divided by ``temperature``.
-  - CE over the [1 + K]-way classification with the positive at index 0.
-  - Mask out padding positions (supervision_id == 0).
-
-The loss reads the item embedding table directly so the positive/negative
-logits come from the same weight matrix the model is updating.
+Per-position, K uniform negatives drawn from ``[1, num_items+1)`` (id 0 is
+the padding row and must not be a negative). Positive + negative item
+embeddings are L2-normalized before scoring (canonical
+``negatives_sampler.normalize_embeddings`` / ``item_l2_norm=True``); the
+query is already normalized by ``L2NormEmbeddingPostprocessor``. Logits are
+divided by temperature; collisions with the positive id get a large-negative
+logit so they contribute ~0 softmax weight. CE over the (1+K)-way head with
+the positive at index 0. Loss masked by ``supervision_ids != 0``.
 """
 from __future__ import annotations
 
@@ -52,18 +46,6 @@ class SampledSoftmaxLoss(nn.Module):
         item_embedding_weight: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """
-        Args:
-            predictions: must contain
-                seq_embeddings  [B, N, D]
-                supervision_ids [B, N]  long  (0 = padding)
-                valid_mask      [B, N]  bool
-            labels: ignored (kept for the MultiTaskLoss-compatible signature).
-            item_embedding_weight: [V+1, D]. Required.
-
-        Returns:
-            (total_loss, {"next_item": total_loss}) for trainer-side logging.
-        """
         if item_embedding_weight is None:
             raise ValueError(
                 "SampledSoftmaxLoss requires item_embedding_weight (the model's "
@@ -72,12 +54,17 @@ class SampledSoftmaxLoss(nn.Module):
 
         seq = predictions["seq_embeddings"]
         sup = predictions["supervision_ids"]
-        valid = predictions["valid_mask"]
+        # Loss weighting follows upstream `ar_mask = supervision_ids[:, 1:] != 0`
+        # — every position with a non-padding supervision label contributes,
+        # which (after the keep-last-item dataset change) gives a loss term
+        # at past_lengths-1 predicting the held-out target. Using
+        # `past_ids != 0` here would (a) miss zero-valued sup positions at the
+        # tail and (b) spuriously add a loss term at the last real position
+        # whose sup is the trailing zero pad.
+        valid = sup != 0
         B, N, D = seq.shape
         K = self.num_negatives
 
-        # L2-normalize the positive item embedding (canonical
-        # negatives_sampler.normalize_embeddings on supervision_embeddings).
         sup_emb = item_embedding_weight[sup]
         sup_emb = sup_emb / torch.clamp(
             torch.linalg.norm(sup_emb, ord=2, dim=-1, keepdim=True),
@@ -85,11 +72,6 @@ class SampledSoftmaxLoss(nn.Module):
         )
         pos_logit = (seq * sup_emb).sum(-1) / self.temperature  # [B, N]
 
-        # Sample over valid item ids only ([1, num_items+1)). The canonical
-        # LocalNegativesSampler indexes into _all_item_ids — a tensor of the
-        # surviving valid ids — so id 0 (padding row, zero vector) is never
-        # returned. Exposing id 0 here injects a "free" hard-negative whose
-        # score is always 0 and bleeds gradient mass away from real items.
         neg_ids = torch.randint(
             low=1, high=self.num_items + 1, size=(B, N, K),
             device=seq.device, dtype=torch.long,
@@ -97,7 +79,6 @@ class SampledSoftmaxLoss(nn.Module):
         collision = neg_ids == sup.unsqueeze(-1)
 
         neg_emb = item_embedding_weight[neg_ids]               # [B, N, K, D]
-        # L2-normalize negative item embeddings (canonical normalize_embeddings).
         neg_emb = neg_emb / torch.clamp(
             torch.linalg.norm(neg_emb, ord=2, dim=-1, keepdim=True),
             min=self.l2_norm_eps,

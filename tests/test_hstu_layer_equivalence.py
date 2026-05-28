@@ -11,11 +11,14 @@ from __future__ import annotations
 import torch
 
 from primus_dlrm.config import HSTUConfig
-from primus_dlrm.models.hstu import STULayer
-from primus_dlrm.models.hstu.position_encoder import (
+from primus_dlrm.models.hstu import (
     RelativeBucketedTimeAndPositionBasedBias,
+    STULayer,
 )
-from primus_dlrm.models.hstu._canonical_ref import RelativeBiasRef, STULayerRef
+from primus_dlrm.models.hstu.ops.pytorch.pt_hstu_attention import (
+    RelativeBiasRef,
+    STULayerRef,
+)
 
 
 def _seed(s: int = 0):
@@ -24,8 +27,7 @@ def _seed(s: int = 0):
 
 def _copy_layer_weights(src: STULayer, dst: STULayerRef) -> None:
     with torch.no_grad():
-        dst._uvqk.weight.copy_(src._uvqk.weight)
-        dst._uvqk.bias.copy_(src._uvqk.bias)
+        dst._uvqk.copy_(src._uvqk)
         dst._o.weight.copy_(src._o.weight)
         dst._o.bias.copy_(src._o.bias)
         dst._norm_input.weight.copy_(src._norm_input.weight)
@@ -95,7 +97,7 @@ def test_stulayer_backward_matches_ref():
     assert torch.allclose(x1.grad, x2.grad, atol=1e-6, rtol=1e-5), (
         x1.grad - x2.grad).abs().max().item()
     assert torch.allclose(
-        layer._uvqk.weight.grad, ref._uvqk.weight.grad, atol=1e-6, rtol=1e-5,
+        layer._uvqk.grad, ref._uvqk.grad, atol=1e-6, rtol=1e-5,
     )
     assert torch.allclose(
         layer._o.weight.grad, ref._o.weight.grad, atol=1e-6, rtol=1e-5,

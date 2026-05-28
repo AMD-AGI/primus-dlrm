@@ -18,8 +18,14 @@ import sys
 from pathlib import Path
 
 UPSTREAM = {
-    "ml-1m":  {"HR@10": 0.3097, "HR@50": 0.5754, "NDCG@10": 0.1720},
-    "ml-20m": {"HR@10": 0.3273, "HR@50": 0.5889, "NDCG@10": 0.1895},
+    "ml-1m": {
+        "HR@10": 0.3097, "HR@50": 0.5754, "HR@200": 0.7716,
+        "NDCG@10": 0.1720, "NDCG@50": 0.2307, "NDCG@200": 0.2606,
+    },
+    "ml-20m": {
+        "HR@10": 0.3273, "HR@50": 0.5889, "HR@200": 0.7952,
+        "NDCG@10": 0.1895, "NDCG@50": 0.2473, "NDCG@200": 0.2787,
+    },
 }
 
 # Acceptance: each tracked metric within this absolute tolerance of upstream.

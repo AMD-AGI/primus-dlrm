@@ -1,4 +1,5 @@
-"""Right-pad collate for sequential HSTU batches.
+"""Right-pad collate fns for sequential HSTU batches (mirrors upstream
+``generative_recommenders/research/data/reco_dataset.py``).
 
 Train collate produces:
   past_ids        [B, N]  int64   — right-padded with 0
@@ -19,14 +20,6 @@ import numpy as np
 import torch
 
 
-def _pad_right(arr: np.ndarray, length: int, pad_value: int = 0) -> np.ndarray:
-    if arr.shape[0] >= length:
-        return arr[:length]
-    out = np.full((length,), pad_value, dtype=arr.dtype)
-    out[: arr.shape[0]] = arr
-    return out
-
-
 def collate_sequential_train(
     samples: list[dict], max_sequence_length: int,
 ) -> dict[str, torch.Tensor]:
@@ -44,8 +37,6 @@ def collate_sequential_train(
         past_lens[i] = L
         past_ids[i, :L] = ids
         past_ts[i, :L] = ts
-        # Supervision = next item at each position. Last position has no next
-        # item so it stays 0 (masked by the loss).
         if L > 1:
             sup_ids[i, : L - 1] = ids[1:]
 
@@ -54,9 +45,6 @@ def collate_sequential_train(
         "past_timestamps": torch.from_numpy(past_ts),
         "supervision_ids": torch.from_numpy(sup_ids),
         "past_lengths": torch.from_numpy(past_lens),
-        # Placeholder label tensor; MultiTaskLoss path isn't taken in HSTU
-        # mode, but a trainer that inspects ``active_tasks`` will still want
-        # a per-sample label tensor by name.
         "next_item": torch.zeros((B,), dtype=torch.float32),
     }
 
@@ -84,6 +72,13 @@ def collate_sequential_eval(
             sup_ids[i, : L - 1] = ids[1:]
         target_ids[i] = s["target_id"]
         target_ts[i] = s["target_timestamp"]
+        # Match upstream: scatter target timestamp into past_timestamps at
+        # past_lengths so the relative-bias `ext[i+1] - ts[j]` at the query
+        # position (i = past_lengths-1) sees `target_ts - ts[j]` — same as
+        # the training-time bias. Without this, eval uses Δt = 0 - ts[j] at
+        # the query row, a train/eval distribution shift that hurts ranking.
+        if L < N:
+            past_ts[i, L] = target_ts[i]
 
     return {
         "past_ids": torch.from_numpy(past_ids),

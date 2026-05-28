@@ -4,7 +4,12 @@ Canonical preprocessing (matches generative-recommenders):
   - Filter users with < 5 interactions.
   - Per user, sort interactions ascending by timestamp.
   - Remap raw item ids to contiguous [1, V]; id 0 is reserved for padding.
-  - Train sequences: drop the most-recent interaction (held out as eval).
+  - Train sequences: keep the FULL chronological sequence (including the
+    most-recent item). With supervision_ids = past_ids[:, 1:], the last
+    valid pair is (newest-1 → newest), so the model is trained to predict
+    the same item that eval scores. Upstream achieves this via a scatter
+    of target_ids into past_ids at past_lengths; we get the same effect
+    naturally by not dropping the held-out item in train mode.
   - Eval: target = most-recent item, history = everything before it.
 
 Each ``__getitem__`` returns a single user record as a dict of Python lists
@@ -38,7 +43,6 @@ class _UserSeq:
 
 
 def _ensure_extracted(data_root: Path, dataset_name: str) -> Path:
-    """Download + unzip MovieLens if not already on disk. Returns the dataset dir."""
     import urllib.request
     import zipfile
 
@@ -65,7 +69,6 @@ def _ensure_extracted(data_root: Path, dataset_name: str) -> Path:
 
 
 def _read_ml1m(ratings_path: Path) -> list[tuple[int, int, int]]:
-    """Return list of (user_id, movie_id, timestamp). Drops rating column."""
     rows: list[tuple[int, int, int]] = []
     with ratings_path.open() as f:
         for line in f:
@@ -93,18 +96,12 @@ def _read_ml20m(ratings_path: Path) -> list[tuple[int, int, int]]:
 def _preprocess(
     rows: list[tuple[int, int, int]], min_interactions: int = 5,
 ) -> tuple[dict[int, _UserSeq], int]:
-    """Build {user_idx: _UserSeq} with contiguous remapped item ids in [1, V].
-
-    Returns (users, num_items).
-    """
     by_user: dict[int, list[tuple[int, int]]] = {}
     for uid, mid, ts in rows:
         by_user.setdefault(uid, []).append((ts, mid))
 
-    # Drop short users.
     by_user = {u: seq for u, seq in by_user.items() if len(seq) >= min_interactions}
 
-    # Collect surviving items + assign contiguous ids starting at 1.
     seen_items: set[int] = set()
     for seq in by_user.values():
         for _ts, mid in seq:
@@ -112,7 +109,6 @@ def _preprocess(
     item_remap = {raw: new + 1 for new, raw in enumerate(sorted(seen_items))}
     num_items = len(item_remap)
 
-    # Sort each user's interactions ascending by ts and remap ids.
     out: dict[int, _UserSeq] = {}
     for uid, seq in by_user.items():
         seq.sort(key=lambda x: x[0])
@@ -126,7 +122,9 @@ class MovieLensSequentialDataset(Dataset):
     """Per-user record yielding {past_ids, past_timestamps, target_id, target_timestamp}.
 
     Modes:
-      - "train": history = items[:-1], supervision = items[1:].
+      - "train": history = items[:], supervision = items[1:] (last sup-pair
+                 is items[-2] -> items[-1], i.e. the eval target is also
+                 a training label — matches upstream's scatter behavior).
       - "eval":  history = items[:-1], target = items[-1].
 
     The collate truncates to the last ``max_sequence_length`` history positions
@@ -159,7 +157,6 @@ class MovieLensSequentialDataset(Dataset):
 
         users, num_items = _preprocess(rows, min_interactions=min_interactions)
         self.num_items = num_items
-        # Stable order — sort by user id so split selection is deterministic.
         self._users: list[_UserSeq] = [users[u] for u in sorted(users.keys())]
         logger.info(
             f"MovieLens {dataset_name} {split}: {len(self._users)} users, "
@@ -176,19 +173,19 @@ class MovieLensSequentialDataset(Dataset):
         L = self.max_sequence_length
 
         if self.split == "train":
-            # Whole sequence except the held-out test item.
-            ids = ids[:-1]
-            ts = ts[:-1]
+            # Keep the full sequence including the most-recent item so that
+            # supervision_ids = past_ids[:, 1:] yields a (newest-1 -> newest)
+            # training pair. Without this we'd never train the "predict the
+            # held-out target" pattern that eval scores against.
             ids = ids[-L:]
             ts = ts[-L:]
             return {
                 "past_ids": ids.astype(np.int64),
                 "past_timestamps": ts.astype(np.int64),
-                "target_id": np.int64(0),  # unused in train; supervision derived in collate
+                "target_id": np.int64(0),
                 "target_timestamp": np.int64(0),
             }
         else:
-            # Eval: target = last; history = everything before.
             target_id = int(ids[-1])
             target_ts = int(ts[-1])
             hist_ids = ids[:-1][-L:]

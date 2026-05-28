@@ -16,7 +16,12 @@ import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+from torch.optim.lr_scheduler import (
+    ConstantLR,
+    CosineAnnealingLR,
+    LinearLR,
+    SequentialLR,
+)
 from torch.utils.data import DataLoader, DistributedSampler
 
 from primus_dlrm.config import Config
@@ -328,14 +333,26 @@ class DistributedTrainer:
                         f"value={tc.sparse_warmup_value}")
 
         total_steps = tc.epochs * len(train_loader)
-        warmup = LinearLR(self.optimizer, start_factor=tc.warmup_start_factor, total_iters=tc.warmup_steps)
-        cosine = CosineAnnealingLR(self.optimizer, T_max=max(total_steps - tc.warmup_steps, 1))
-        self.scheduler = SequentialLR(
-            self.optimizer, [warmup, cosine], milestones=[tc.warmup_steps],
-        )
+        if tc.loss_type == "sampled_softmax":
+            # Canonical HSTU training (mirrors upstream `train.py`): constant
+            # LR for the full schedule, no cosine decay. The cosine schedule
+            # drives LR to ~0 past the midpoint and caps HR@10 well below the
+            # reported metrics. Upstream applies only an optional linear
+            # warmup ramp; the gin recipe sets num_warmup_steps=0.
+            self.scheduler = ConstantLR(
+                self.optimizer, factor=1.0, total_iters=max(total_steps, 1),
+            )
+        else:
+            warmup = LinearLR(self.optimizer, start_factor=tc.warmup_start_factor, total_iters=tc.warmup_steps)
+            cosine = CosineAnnealingLR(self.optimizer, T_max=max(total_steps - tc.warmup_steps, 1))
+            self.scheduler = SequentialLR(
+                self.optimizer, [warmup, cosine], milestones=[tc.warmup_steps],
+            )
 
         if tc.loss_type == "sampled_softmax":
-            from primus_dlrm.models.hstu.losses import SampledSoftmaxLoss
+            from primus_dlrm.models.hstu.research.modeling.sequential.autoregressive_losses import (
+                SampledSoftmaxLoss,
+            )
             ss = tc.sampled_softmax
             inner = _unwrap(self.model)
             num_items = getattr(inner, "num_items", None)

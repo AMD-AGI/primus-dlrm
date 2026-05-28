@@ -95,11 +95,11 @@ from primus_dlrm.distributed.wrapper import wrap_model
 from primus_dlrm.evaluation.metrics import evaluate_ranking, evaluate_ranking_peruser
 from primus_dlrm.models.dlrm import DLRMBaseline
 from primus_dlrm.models.hstu import HSTUTransducer
-from primus_dlrm.models.hstu.eval import (
+from primus_dlrm.models.hstu.research.data.eval import (
     RankingMetricSums, evaluate_batch_full_vocab,
 )
-from primus_dlrm.models.hstu.data.movielens import MovieLensSequentialDataset
-from primus_dlrm.models.hstu.data.collate import (
+from primus_dlrm.models.hstu.research.data.movielens import MovieLensSequentialDataset
+from primus_dlrm.models.hstu.research.data.reco_dataset import (
     collate_sequential_eval, collate_sequential_train,
 )
 from primus_dlrm.training.dist_trainer import DistributedTrainer

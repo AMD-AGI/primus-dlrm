@@ -6,7 +6,8 @@ dist/
 build/
 data/
 !primus_dlrm/data/
-!primus_dlrm/models/hstu/research/data/
+!primus_dlrm/models/hstu/data/
+!primus_dlrm/models/hstu/generative_recommenders/**/data/
 *.pt
 *.pth
 runs/

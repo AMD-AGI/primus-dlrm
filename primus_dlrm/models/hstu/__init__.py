@@ -1,39 +1,17 @@
-"""HSTU canonical reimplementation.
+"""HSTU canonical training, backed by the vendored upstream
+``generative_recommenders`` tree under [generative_recommenders/](generative_recommenders/).
 
-Directory layout mirrors meta-recsys/generative-recommenders for apples-to-apples
-comparison and future development:
+Two upstream implementations are exposed via the ``model.hstu.implementation``
+config field, dispatched by :func:`build_transducer`:
 
-  primus_dlrm/models/hstu/
-    research/
-      modeling/sequential/
-        hstu.py                          # STULayer, STUStack, HSTUTransducer,
-                                         # RelativeBucketedTimeAndPositionBasedBias
-        input_features_preprocessors.py  # LearnablePositionalEmbeddingInputFeaturesPreprocessor
-        output_postprocessors.py         # L2NormEmbeddingPostprocessor
-        autoregressive_losses.py         # SampledSoftmaxLoss
-      data/
-        movielens.py                     # MovieLensSequentialDataset
-        reco_dataset.py                  # collate_sequential_train/eval
-        eval.py                          # evaluate_batch_full_vocab, RankingMetricSums
-    ops/pytorch/
-      pt_hstu_attention.py               # reference attention math (oracle for L1 test)
+- ``research`` — pure PyTorch + fbgemm (paper-style; default; ROCm-friendly).
+- ``modules``  — Triton + custom HSTU CUDA kernels (production-style; lazy).
 
-Reimplemented from the published HSTU paper math; no upstream code vendored.
+The ``HSTUTransducer`` alias preserves the historical import site at
+[scripts/run_distributed.py:97](../../../scripts/run_distributed.py#L97).
 """
-from primus_dlrm.models.hstu.research.modeling.sequential.autoregressive_losses import (
-    SampledSoftmaxLoss,
-)
-from primus_dlrm.models.hstu.research.modeling.sequential.hstu import (
-    HSTUTransducer,
-    RelativeBucketedTimeAndPositionBasedBias,
-    STULayer,
-    STUStack,
-)
+from primus_dlrm.models.hstu.wrappers import build_transducer
 
-__all__ = [
-    "HSTUTransducer",
-    "RelativeBucketedTimeAndPositionBasedBias",
-    "STULayer",
-    "STUStack",
-    "SampledSoftmaxLoss",
-]
+HSTUTransducer = build_transducer
+
+__all__ = ["HSTUTransducer", "build_transducer"]

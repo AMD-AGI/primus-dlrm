@@ -1,0 +1,84 @@
+# Canonical HSTU on MovieLens-1M.
+# Mirrors meta-recsys/generative-recommenders/configs/ml-1m/hstu-sampled-softmax-n128-final.gin
+# Reference reported metrics (verified 04/15/2024):
+#   HR@10 = 0.3097, HR@50 = 0.5754, NDCG@10 = 0.1720
+data:
+  format: "sequential"
+  num_workers: 4
+  data_dir: "data"
+  schema: schemas/yambda.yaml
+  sequential:
+    dataset_name: "ml-1m"
+    max_sequence_length: 200
+    data_path: "data/movielens"
+
+feature:
+  sequence_groups: {}
+  scalar_features: []
+  dense_features: []
+
+model:
+  model_type: "hstu"
+  embedding_dim: 50
+  embedding_tables: []
+  hstu:
+    implementation: "research"
+    d_model: 50
+    num_heads: 1
+    attention_dim: 50
+    hidden_dim: 50
+    n_layers: 2
+    dropout: 0.2
+    attn_dropout_rate: 0.0
+    layer_norm_eps: 1.0e-6
+    init_std: 0.02
+    num_time_buckets: 128
+    max_seq_len: 200
+    # Upstream gr_output_length default = 10 (train.py:127, not in the gin file
+    # but used by the train_fn that produced the README numbers). Enlarges
+    # attn mask + pos-emb + rel-bias and gives the encoder 10 trailing zero
+    # positions per sample (the generative pretext).
+    max_output_len: 10
+    normalization: "rel_bias"
+    linear_config: "uvqk"
+    use_relative_time_pos_bias: true
+
+train:
+  batch_size: 128
+  lr: 1.0e-3
+  weight_decay: 0.0
+  epochs: 101
+  # Canonical config uses no warmup. Using total_iters=1 + start_factor=1.0
+  # is the identity for the first step and avoids LinearLR edge-cases at 0.
+  warmup_steps: 1
+  warmup_start_factor: 1.0
+  bf16: false
+  allow_tf32: true
+  grad_clip: 0.0
+  log_interval: 50
+  eval_interval: 5
+  checkpoint_dir: "results"
+  seed: 42
+  shuffle: true
+  save_checkpoint: false
+  dense_optimizer: "adamw"
+  adamw_betas: [0.9, 0.98]
+  loss_type: "sampled_softmax"
+  loss_weights: {}
+  sampled_softmax:
+    num_negatives: 128
+    temperature: 0.05
+    collision_logit: -50000.0
+    # NOTE: this field is currently inert on the HSTU research path.
+    # research_wrapper.py unconditionally builds LocalNegativesSampler
+    # (item_l2_norm=True, l2_norm_eps=1e-6), matching upstream's
+    # train_fn.sampling_strategy = "local" branch in
+    # generative_recommenders/research/trainer/train.py:245. Upstream's
+    # other option ("in-batch") is not wired through the wrapper.
+    sampling_strategy: "local"
+
+distributed:
+  enabled: true
+  dense_strategy: "ddp"
+  num_nodes: 1
+  gpus_per_node: 1
